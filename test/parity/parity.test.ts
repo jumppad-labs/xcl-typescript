@@ -97,13 +97,66 @@ function withoutDurations(record: JsonObject): JsonObject {
   return { ...record, pretty_log: lines.map((line: unknown) => (typeof line === "string" ? line.replace(/ duration=<duration>/g, "") : line)) };
 }
 
-/** Throws naming the fixture and the first path where the two records differ, with no key left out. */
-function assertSameRecord(name: string, go: JsonObject, node: JsonObject): void {
-  const found = firstDifference(withoutDurations(go), withoutDurations(node));
-  if (found !== undefined) {
-    const [path, left, right] = found;
-    assert.fail(`fixture ${name}: the records differ at ${path}: go=${JSON.stringify(left)} node=${JSON.stringify(right)}`);
+/** The value at a dotted path of a decoded record, or undefined. */
+function valueAt(record: unknown, path: string): unknown {
+  let value = record;
+  for (const key of path.split(".")) {
+    if (!isObject(value)) {
+      return undefined;
+    }
+    value = value[key];
   }
+  return value;
+}
+
+/**
+ * The entries of each list that the other does not hold, counting repeats,
+ * each as JSON. Two lists of another length, such as two pretty logs, are told
+ * apart by these rather than by their lengths alone.
+ */
+function onlyOnOneSide(left: unknown[], right: unknown[]): { left: string[]; right: string[] } {
+  const remaining = new Map<string, number>();
+  for (const entry of right) {
+    const key = JSON.stringify(entry);
+    remaining.set(key, (remaining.get(key) ?? 0) + 1);
+  }
+  const leftOnly: string[] = [];
+  for (const entry of left) {
+    const key = JSON.stringify(entry);
+    const count = remaining.get(key) ?? 0;
+    if (count > 0) {
+      remaining.set(key, count - 1);
+    } else {
+      leftOnly.push(key);
+    }
+  }
+  const rightOnly = [...remaining].flatMap(([key, count]) => Array<string>(count).fill(key));
+  return { left: leftOnly, right: rightOnly };
+}
+
+/**
+ * Throws naming the fixture and the first path where the two records differ,
+ * with no key left out. When that path holds two lists of another length, the
+ * entries found on only one side follow, so a failure in CI says what was
+ * missing rather than only how many.
+ */
+function assertSameRecord(name: string, go: JsonObject, node: JsonObject): void {
+  const goRecord = withoutDurations(go);
+  const nodeRecord = withoutDurations(node);
+  const found = firstDifference(goRecord, nodeRecord);
+  if (found === undefined) {
+    return;
+  }
+
+  const [path, left, right] = found;
+  let message = `fixture ${name}: the records differ at ${path}: go=${JSON.stringify(left)} node=${JSON.stringify(right)}`;
+  const goList = valueAt(goRecord, path);
+  const nodeList = valueAt(nodeRecord, path);
+  if (Array.isArray(goList) && Array.isArray(nodeList)) {
+    const only = onlyOnOneSide(goList, nodeList);
+    message += `\nonly in go:\n${only.left.join("\n") || "(none)"}\nonly in node:\n${only.right.join("\n") || "(none)"}`;
+  }
+  assert.fail(message);
 }
 
 const runProgram = promisify(execFile);
@@ -231,6 +284,18 @@ test("a printed report that differs fails naming the fixture and the key", () =>
 test("a pretty log group that differs fails naming the fixture and the group", () => {
   assert.throws(() => assertSameRecord("outputs", { pretty_log: ["<time> INFO apply start"] }, { pretty_log: ["<time> INFO apply begin"] }), {
     message: 'fixture outputs: the records differ at pretty_log[0]: go="<time> INFO apply start" node="<time> INFO apply begin"',
+  });
+});
+
+test("a pretty log of another length fails listing the groups found on only one side", () => {
+  const go = { pretty_log: ["<time> INFO apply start", "<time> INFO create success resource=app.web", "<time> INFO apply success"] };
+  const node = { pretty_log: ["<time> INFO apply start", "<time> INFO apply success"] };
+
+  assert.throws(() => assertSameRecord("annotations", go, node), {
+    message:
+      'fixture annotations: the records differ at pretty_log: go="list of 3" node="list of 2"\n' +
+      'only in go:\n"<time> INFO create success resource=app.web"\n' +
+      "only in node:\n(none)",
   });
 });
 
